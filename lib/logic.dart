@@ -1,0 +1,200 @@
+import 'db.dart';
+
+/// شرط "الطالب فعلي في المقرر" حسب نوع المتطلب السابق (r = course_requirements, s = student_data).
+///  - لا يوجد متطلب: الجميع.
+///  - النوع 1: لم يسجّل الطالب أي مقرر من b1..b3 في الملف (الملف = المتبقي فقط).
+///  - النوع 2: الساعات المنجزة + المسجلة >= b1.
+///  - النوع 3: الساعات >= b2 ولم يسجّل المقرر b1.
+// ===== SQL-BEGIN =====
+const String kOkExpr = '''
+(
+  r.course_num IS NULL
+  OR (r.req_type = 1 AND NOT EXISTS (
+        SELECT 1 FROM student_data p
+        WHERE p.student_id = s.student_id
+          AND p.course_num IN (r.b1, r.b2, r.b3)))
+  OR (r.req_type = 2 AND s.total_hours >= CAST(r.b1 AS REAL))
+  OR (r.req_type = 3 AND s.total_hours >= CAST(r.b2 AS REAL)
+        AND NOT EXISTS (
+          SELECT 1 FROM student_data p
+          WHERE p.student_id = s.student_id AND p.course_num = r.b1))
+)''';
+
+/// {TABLE} = course_data | course_data_shared ، {EXTRA} = شرط إضافي (للمشتركة)
+const String kRebuildTemplate = '''
+INSERT INTO {TABLE} (course_num, course_name, total_students, actual_students)
+SELECT s.course_num,
+       MIN(s.course_name),
+       COUNT(DISTINCT s.student_id),
+       COUNT(DISTINCT CASE WHEN {OK} THEN s.student_id END)
+FROM student_data s
+LEFT JOIN course_requirements r ON r.course_num = s.course_num
+WHERE (? IS NULL OR s.last_major = ?) {EXTRA}
+GROUP BY s.course_num''';
+
+const String kStudentsTemplate = '''
+SELECT DISTINCT s.student_id, s.student_name, s.class_rank, s.last_major, s.total_hours
+FROM student_data s
+LEFT JOIN course_requirements r ON r.course_num = s.course_num
+WHERE s.course_num = ? AND (? IS NULL OR s.last_major = ?) AND {OK}
+ORDER BY s.student_name''';
+
+const String kGraduatesSql = '''
+SELECT student_id,
+       MIN(student_name) AS student_name,
+       MAX(total_hours) AS total_hours,
+       SUM(COALESCE(cr, 0)) AS remaining_credit,
+       GROUP_CONCAT(course_num || ' - ' || COALESCE(course_name, '') || ' - ' || COALESCE(cr, 0) || ' س', ' | ') AS remaining_courses
+FROM student_data
+WHERE total_hours >= ? AND (? IS NULL OR last_major = ?)
+GROUP BY student_id
+ORDER BY student_name''';
+// ===== SQL-END =====
+
+class Logic {
+  static const defaultMajor = 'BS in IT Engineering';
+
+  static Future<String> major() async =>
+      (await AppDb.getSetting('major')) ?? defaultMajor;
+
+  /// إعادة حساب جدولي المقررات (الاختصاص + المشتركة) داخل معاملة واحدة.
+  static Future<void> recompute() async {
+    final m = await major();
+    await AppDb.db.transaction((txn) async {
+      await txn.delete('course_data');
+      await txn.delete('course_data_shared');
+      await txn.rawInsert(
+        kRebuildTemplate
+            .replaceAll('{TABLE}', 'course_data')
+            .replaceAll('{OK}', kOkExpr)
+            .replaceAll('{EXTRA}', ''),
+        [m, m],
+      );
+      await txn.rawInsert(
+        kRebuildTemplate
+            .replaceAll('{TABLE}', 'course_data_shared')
+            .replaceAll('{OK}', kOkExpr)
+            .replaceAll('{EXTRA}',
+                'AND s.course_num IN (SELECT course_num FROM course_shared)'),
+        [null, null],
+      );
+    });
+  }
+
+  static Future<List<Map<String, Object?>>> courses(
+      {required bool shared, String query = ''}) {
+    final t = shared ? 'course_data_shared' : 'course_data';
+    final q = '%${query.trim()}%';
+    return AppDb.db.rawQuery(
+        'SELECT * FROM $t WHERE course_num LIKE ? OR course_name LIKE ? ORDER BY course_num',
+        [q, q]);
+  }
+
+  static Future<List<Map<String, Object?>>> students(String courseNum,
+      {required bool actualOnly, required bool shared}) async {
+    final m = shared ? null : await major();
+    final sql = kStudentsTemplate.replaceAll('{OK}', actualOnly ? kOkExpr : '1');
+    return AppDb.db.rawQuery(sql, [courseNum, m, m]);
+  }
+
+  static Future<List<Map<String, Object?>>> graduates(int minHours) async {
+    final m = await major();
+    return AppDb.db.rawQuery(kGraduatesSql, [minHours, m, m]);
+  }
+
+  static Future<List<String>> majors() async {
+    final r = await AppDb.db.rawQuery(
+        'SELECT DISTINCT last_major AS m FROM student_data WHERE last_major IS NOT NULL ORDER BY 1');
+    return r.map((e) => e['m'] as String).toList();
+  }
+
+  // ---- المتطلبات ----
+  static Future<List<Map<String, Object?>>> requirements() =>
+      AppDb.db.query('course_requirements', orderBy: 'course_num');
+
+  /// يرمي استثناء برسالة عربية عند خطأ في المدخلات.
+  static Future<void> saveRequirement(
+      {int? id,
+      required String courseNum,
+      required int type,
+      String b1 = '',
+      String b2 = '',
+      String b3 = ''}) async {
+    courseNum = courseNum.trim();
+    b1 = b1.trim();
+    b2 = b2.trim();
+    b3 = b3.trim();
+    if (courseNum.isEmpty) throw 'رمز المقرر مطلوب';
+    if (type == 1 && b1.isEmpty) throw 'أدخل مقررًا سابقًا واحدًا على الأقل';
+    if (type == 2 && int.tryParse(b1) == null) {
+      throw 'عدد الساعات يجب أن يكون رقمًا';
+    }
+    if (type == 3) {
+      if (b1.isEmpty) throw 'أدخل رمز المقرر السابق';
+      if (int.tryParse(b2) == null) throw 'عدد الساعات يجب أن يكون رقمًا';
+    }
+    final row = {
+      'course_num': courseNum,
+      'req_type': type,
+      'b1': b1.isEmpty ? null : b1,
+      'b2': b2.isEmpty ? null : b2,
+      'b3': b3.isEmpty ? null : b3,
+    };
+    try {
+      if (id == null) {
+        await AppDb.db.insert('course_requirements', row);
+      } else {
+        await AppDb.db
+            .update('course_requirements', row, where: 'id=?', whereArgs: [id]);
+      }
+    } catch (e) {
+      if (e.toString().contains('UNIQUE')) {
+        throw 'المقرر $courseNum له متطلب مسجّل مسبقًا';
+      }
+      rethrow;
+    }
+    await recompute();
+  }
+
+  static Future<void> deleteRequirement(int id) async {
+    await AppDb.db
+        .delete('course_requirements', where: 'id=?', whereArgs: [id]);
+    await recompute();
+  }
+
+  // ---- المقررات المشتركة ----
+  static Future<List<Map<String, Object?>>> sharedList() =>
+      AppDb.db.query('course_shared', orderBy: 'course_num');
+
+  static Future<void> addShared(String num, String name) async {
+    num = num.trim();
+    if (num.isEmpty) throw 'رمز المقرر مطلوب';
+    if (name.trim().isEmpty) {
+      final r = await AppDb.db.rawQuery(
+          'SELECT course_name FROM student_data WHERE course_num=? LIMIT 1',
+          [num]);
+      if (r.isNotEmpty) name = (r.first['course_name'] ?? '') as String;
+    }
+    try {
+      await AppDb.db
+          .insert('course_shared', {'course_num': num, 'course_name': name.trim()});
+    } catch (e) {
+      if (e.toString().contains('UNIQUE')) throw 'المقرر $num موجود مسبقًا';
+      rethrow;
+    }
+    await recompute();
+  }
+
+  static Future<void> deleteShared(int id) async {
+    await AppDb.db.delete('course_shared', where: 'id=?', whereArgs: [id]);
+    await recompute();
+  }
+}
+
+String fmtNum(Object? v) {
+  if (v == null) return '';
+  if (v is num) {
+    return v == v.truncate() ? v.truncate().toString() : v.toStringAsFixed(2);
+  }
+  return v.toString();
+}

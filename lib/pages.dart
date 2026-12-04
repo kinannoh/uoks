@@ -1,0 +1,968 @@
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+
+import 'db.dart';
+import 'export.dart';
+import 'importer.dart';
+import 'logic.dart';
+
+// ---------- أدوات مشتركة ----------
+
+void toast(BuildContext c, String msg, {bool error = false}) {
+  ScaffoldMessenger.of(c).showSnackBar(SnackBar(
+    content: Text(msg),
+    backgroundColor: error ? Colors.red.shade800 : null,
+    duration: Duration(seconds: error ? 6 : 3),
+  ));
+}
+
+String errText(Object e) => e is String ? e : 'حدث خطأ: $e';
+
+Future<bool> confirm(BuildContext c, String title, String body,
+    {String ok = 'تأكيد'}) async {
+  final r = await showDialog<bool>(
+    context: c,
+    builder: (_) => Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: Text(ok)),
+        ],
+      ),
+    ),
+  );
+  return r == true;
+}
+
+/// يعرض مؤشر انتظار أثناء تنفيذ عملية طويلة.
+Future<T?> busy<T>(BuildContext c, String msg, Future<T> Function() job) async {
+  showDialog(
+    context: c,
+    barrierDismissible: false,
+    builder: (_) => Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        content: Row(children: [
+          const SizedBox(width: 28, height: 28, child: CircularProgressIndicator()),
+          const SizedBox(width: 16),
+          Text(msg),
+        ]),
+      ),
+    ),
+  );
+  try {
+    return await job();
+  } catch (e) {
+    if (c.mounted) toast(c, errText(e), error: true);
+    return null;
+  } finally {
+    if (c.mounted) Navigator.of(c, rootNavigator: true).pop();
+  }
+}
+
+Widget pageTitle(String t, {List<Widget> actions = const []}) => Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Row(children: [
+        Expanded(child: Text(t, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700))),
+        ...actions,
+      ]),
+    );
+
+Widget empty(String msg) => Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Text(msg, style: const TextStyle(color: Colors.black54, fontSize: 15)),
+      ),
+    );
+
+Widget tableCard(List<DataColumn> cols, List<DataRow> rows) => Card(
+      clipBehavior: Clip.antiAlias,
+      child: SizedBox.expand(
+        child: SingleChildScrollView(
+          child: SizedBox(
+            width: double.infinity,
+            child: DataTable(
+              columns: cols,
+              rows: rows,
+              headingRowHeight: 44,
+              dataRowMinHeight: 38,
+              dataRowMaxHeight: 52,
+            ),
+          ),
+        ),
+      ),
+    );
+
+// ---------- الملفات ----------
+
+class FilesPage extends StatefulWidget {
+  final VoidCallback onChanged;
+  const FilesPage({super.key, required this.onChanged});
+  @override
+  State<FilesPage> createState() => _FilesPageState();
+}
+
+class _FilesPageState extends State<FilesPage> {
+  List<Map<String, Object?>> files = [];
+  bool loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    files = await AppDb.db.query('excel_files', orderBy: 'id DESC');
+    if (mounted) setState(() => loading = false);
+  }
+
+  Future<void> _import() async {
+    final year = TextEditingController();
+    final sem = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: const Text('استيراد ملف المتبقي'),
+          content: SizedBox(
+            width: 360,
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              TextField(
+                controller: year,
+                decoration: const InputDecoration(labelText: 'السنة الدراسية (مثال: 2026/2027)'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: sem,
+                decoration: const InputDecoration(labelText: 'الفصل (مثال: الأول)'),
+              ),
+            ]),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('اختيار الملف')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    final pick = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['xlsx'],
+    );
+    final path = pick?.files.single.path;
+    if (path == null || !mounted) return;
+    final res = await busy(context, 'جارٍ الاستيراد والحساب…',
+        () => Importer.importFile(path, year.text, sem.text));
+    if (res != null && mounted) {
+      toast(context, 'تم استيراد ${res.rows} سجلًا. الاختصاص المعتمد: ${res.major}');
+      widget.onChanged();
+    }
+  }
+
+  Future<void> _activate(int id) async {
+    final res = await busy(context, 'جارٍ التفعيل…', () => Importer.activate(id));
+    if (res != null && mounted) {
+      toast(context, 'تم تفعيل الملف (${res.rows} سجلًا).');
+      widget.onChanged();
+    }
+  }
+
+  Future<void> _delete(Map<String, Object?> f) async {
+    final active = f['is_active'] == 1;
+    final ok = await confirm(
+      context,
+      'حذف الملف',
+      active
+          ? 'هذا الملف نشط. حذفه سيمسح بيانات الطلاب والمقررات الحالية أيضًا. '
+              'تؤخذ نسخة احتياطية تلقائيًا قبل الحذف.'
+          : 'سيُحذف الملف "${f['file_name']}" من البرنامج.',
+      ok: 'حذف',
+    );
+    if (!ok || !mounted) return;
+    final done = await busy(context, 'جارٍ الحذف…', () async {
+      await Importer.delete(f['id'] as int);
+      return true;
+    });
+    if (done == true && mounted) {
+      toast(context, 'تم الحذف.');
+      widget.onChanged();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (loading) return const Center(child: CircularProgressIndicator());
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      pageTitle('ملفات المتبقي', actions: [
+        FilledButton.icon(
+          onPressed: _import,
+          icon: const Icon(Icons.upload_file),
+          label: const Text('استيراد ملف Excel'),
+        ),
+      ]),
+      Expanded(
+        child: files.isEmpty
+            ? empty('لا توجد ملفات بعد. اضغط «استيراد ملف Excel» لبدء العمل.')
+            : tableCard(const [
+                DataColumn(label: Text('الملف')),
+                DataColumn(label: Text('السنة')),
+                DataColumn(label: Text('الفصل')),
+                DataColumn(label: Text('تاريخ الاستيراد')),
+                DataColumn(label: Text('الحالة')),
+                DataColumn(label: Text('')),
+              ], [
+                for (final f in files)
+                  DataRow(cells: [
+                    DataCell(Text('${f['file_name']}')),
+                    DataCell(Text('${f['academic_year']}')),
+                    DataCell(Text('${f['semester']}')),
+                    DataCell(Text('${f['uploaded_at']}')),
+                    DataCell(f['is_active'] == 1
+                        ? const Chip(label: Text('نشط'), visualDensity: VisualDensity.compact)
+                        : const Text('—')),
+                    DataCell(Row(mainAxisSize: MainAxisSize.min, children: [
+                      if (f['is_active'] != 1)
+                        TextButton(
+                            onPressed: () => _activate(f['id'] as int),
+                            child: const Text('تفعيل')),
+                      IconButton(
+                        tooltip: 'حذف',
+                        onPressed: () => _delete(f),
+                        icon: const Icon(Icons.delete_outline),
+                      ),
+                    ])),
+                  ]),
+              ]),
+      ),
+    ]);
+  }
+}
+
+// ---------- المقررات ----------
+
+class CoursesPage extends StatefulWidget {
+  const CoursesPage({super.key});
+  @override
+  State<CoursesPage> createState() => _CoursesPageState();
+}
+
+class _CoursesPageState extends State<CoursesPage> {
+  bool shared = false;
+  String q = '';
+  List<Map<String, Object?>> rows = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    rows = await Logic.courses(shared: shared, query: q);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _export() async {
+    final path = await exportXlsx(
+      suggestedName: shared ? 'المقررات المشتركة.xlsx' : 'المقررات.xlsx',
+      headers: const ['رمز المقرر', 'اسم المقرر', 'العدد الكلي', 'العدد الفعلي'],
+      rows: [
+        for (final r in rows)
+          [r['course_num'], r['course_name'], r['total_students'], r['actual_students']]
+      ],
+    );
+    if (path != null && mounted) toast(context, 'تم الحفظ: $path');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      pageTitle('المقررات', actions: [
+        SegmentedButton<bool>(
+          segments: const [
+            ButtonSegment(value: false, label: Text('مقررات الاختصاص')),
+            ButtonSegment(value: true, label: Text('المشتركة')),
+          ],
+          selected: {shared},
+          onSelectionChanged: (s) {
+            shared = s.first;
+            _load();
+          },
+        ),
+        const SizedBox(width: 12),
+        OutlinedButton.icon(
+          onPressed: rows.isEmpty ? null : _export,
+          icon: const Icon(Icons.download),
+          label: const Text('تصدير Excel'),
+        ),
+      ]),
+      SizedBox(
+        width: 360,
+        child: TextField(
+          decoration: const InputDecoration(
+            prefixIcon: Icon(Icons.search),
+            hintText: 'ابحث برمز المقرر أو اسمه',
+            filled: true,
+            fillColor: Colors.white,
+            border: OutlineInputBorder(),
+          ),
+          onChanged: (v) {
+            q = v;
+            _load();
+          },
+        ),
+      ),
+      const SizedBox(height: 12),
+      Expanded(
+        child: rows.isEmpty
+            ? empty(q.isEmpty
+                ? 'لا توجد بيانات. استورد ملفًا من صفحة «الملفات».'
+                : 'لا توجد نتائج مطابقة.')
+            : tableCard(const [
+                DataColumn(label: Text('الرمز')),
+                DataColumn(label: Text('المقرر')),
+                DataColumn(label: Text('الكلي'), numeric: true),
+                DataColumn(label: Text('الفعلي'), numeric: true),
+              ], [
+                for (final r in rows)
+                  DataRow(
+                    onSelectChanged: (_) => showDialog(
+                      context: context,
+                      builder: (_) => CourseStudentsDialog(
+                        courseNum: r['course_num'] as String,
+                        courseName: '${r['course_name'] ?? ''}',
+                        shared: shared,
+                      ),
+                    ),
+                    cells: [
+                      DataCell(Text('${r['course_num']}')),
+                      DataCell(Text('${r['course_name'] ?? ''}')),
+                      DataCell(Text('${r['total_students']}')),
+                      DataCell(Text('${r['actual_students']}',
+                          style: const TextStyle(fontWeight: FontWeight.w700))),
+                    ],
+                  ),
+              ]),
+      ),
+    ]);
+  }
+}
+
+class CourseStudentsDialog extends StatefulWidget {
+  final String courseNum, courseName;
+  final bool shared;
+  const CourseStudentsDialog(
+      {super.key, required this.courseNum, required this.courseName, required this.shared});
+  @override
+  State<CourseStudentsDialog> createState() => _CourseStudentsDialogState();
+}
+
+class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
+  bool actualOnly = true;
+  List<Map<String, Object?>> rows = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    rows = await Logic.students(widget.courseNum,
+        actualOnly: actualOnly, shared: widget.shared);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _export() async {
+    final path = await exportXlsx(
+      suggestedName: '${widget.courseNum} ${actualOnly ? 'الفعلي' : 'الكلي'}.xlsx',
+      headers: const ['الرقم الجامعي', 'الاسم', 'السنة', 'الاختصاص', 'الساعات'],
+      rows: [
+        for (final r in rows)
+          [r['student_id'], r['student_name'], r['class_rank'], r['last_major'], r['total_hours']]
+      ],
+    );
+    if (path != null && mounted) toast(context, 'تم الحفظ: $path');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Dialog(
+        child: SizedBox(
+          width: 820,
+          height: 560,
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('${widget.courseNum} — ${widget.courseName}',
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 10),
+              Row(children: [
+                SegmentedButton<bool>(
+                  segments: const [
+                    ButtonSegment(value: true, label: Text('الفعليون')),
+                    ButtonSegment(value: false, label: Text('الكلي')),
+                  ],
+                  selected: {actualOnly},
+                  onSelectionChanged: (s) {
+                    actualOnly = s.first;
+                    _load();
+                  },
+                ),
+                const SizedBox(width: 12),
+                Text('${rows.length} طالبًا'),
+                const Spacer(),
+                OutlinedButton.icon(
+                  onPressed: rows.isEmpty ? null : _export,
+                  icon: const Icon(Icons.download),
+                  label: const Text('تصدير'),
+                ),
+                const SizedBox(width: 8),
+                TextButton(onPressed: () => Navigator.pop(context), child: const Text('إغلاق')),
+              ]),
+              const SizedBox(height: 10),
+              Expanded(
+                child: rows.isEmpty
+                    ? empty('لا يوجد طلاب.')
+                    : tableCard(const [
+                        DataColumn(label: Text('الرقم الجامعي')),
+                        DataColumn(label: Text('الاسم')),
+                        DataColumn(label: Text('السنة')),
+                        DataColumn(label: Text('الاختصاص')),
+                        DataColumn(label: Text('الساعات'), numeric: true),
+                      ], [
+                        for (final r in rows)
+                          DataRow(cells: [
+                            DataCell(Text('${r['student_id']}')),
+                            DataCell(Text('${r['student_name'] ?? ''}')),
+                            DataCell(Text('${r['class_rank'] ?? ''}')),
+                            DataCell(Text('${r['last_major'] ?? ''}')),
+                            DataCell(Text(fmtNum(r['total_hours']))),
+                          ]),
+                      ]),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------- المتطلبات ----------
+
+const _typeLabels = {
+  1: 'مقرر سابق أو أكثر',
+  2: 'عدد ساعات فقط',
+  3: 'ساعات + مقرر سابق',
+};
+
+class RequirementsPage extends StatefulWidget {
+  final VoidCallback onChanged;
+  const RequirementsPage({super.key, required this.onChanged});
+  @override
+  State<RequirementsPage> createState() => _RequirementsPageState();
+}
+
+class _RequirementsPageState extends State<RequirementsPage> {
+  List<Map<String, Object?>> rows = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    rows = await Logic.requirements();
+    if (mounted) setState(() {});
+  }
+
+  String _desc(Map<String, Object?> r) {
+    final b = [r['b1'], r['b2'], r['b3']]
+        .where((e) => e != null && '$e'.isNotEmpty)
+        .map((e) => '$e')
+        .toList();
+    switch (r['req_type']) {
+      case 1:
+        return b.join('، ');
+      case 2:
+        return '${r['b1']} ساعة';
+      default:
+        return '${r['b1']} + ${r['b2']} ساعة';
+    }
+  }
+
+  Future<void> _edit([Map<String, Object?>? r]) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => _RequirementDialog(row: r),
+    );
+    if (saved == true) {
+      await _load();
+      widget.onChanged();
+    }
+  }
+
+  Future<void> _delete(Map<String, Object?> r) async {
+    if (!await confirm(context, 'حذف المتطلب', 'حذف متطلب ${r['course_num']}؟', ok: 'حذف')) {
+      return;
+    }
+    await Logic.deleteRequirement(r['id'] as int);
+    await _load();
+    widget.onChanged();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      pageTitle('متطلبات المقررات', actions: [
+        FilledButton.icon(
+          onPressed: () => _edit(),
+          icon: const Icon(Icons.add),
+          label: const Text('إضافة متطلب'),
+        ),
+      ]),
+      Expanded(
+        child: rows.isEmpty
+            ? empty('لا توجد متطلبات. المقرر بلا متطلب يُحسب فعليوه كل طلاب الاختصاص.')
+            : tableCard(const [
+                DataColumn(label: Text('المقرر')),
+                DataColumn(label: Text('النوع')),
+                DataColumn(label: Text('الشرط')),
+                DataColumn(label: Text('')),
+              ], [
+                for (final r in rows)
+                  DataRow(cells: [
+                    DataCell(Text('${r['course_num']}')),
+                    DataCell(Text(_typeLabels[r['req_type']] ?? '')),
+                    DataCell(Text(_desc(r))),
+                    DataCell(Row(mainAxisSize: MainAxisSize.min, children: [
+                      IconButton(
+                          tooltip: 'تعديل',
+                          onPressed: () => _edit(r),
+                          icon: const Icon(Icons.edit_outlined)),
+                      IconButton(
+                          tooltip: 'حذف',
+                          onPressed: () => _delete(r),
+                          icon: const Icon(Icons.delete_outline)),
+                    ])),
+                  ]),
+              ]),
+      ),
+    ]);
+  }
+}
+
+class _RequirementDialog extends StatefulWidget {
+  final Map<String, Object?>? row;
+  const _RequirementDialog({this.row});
+  @override
+  State<_RequirementDialog> createState() => _RequirementDialogState();
+}
+
+class _RequirementDialogState extends State<_RequirementDialog> {
+  late int type = (widget.row?['req_type'] as int?) ?? 1;
+  late final num_ = TextEditingController(text: '${widget.row?['course_num'] ?? ''}');
+  late final b1 = TextEditingController(text: '${widget.row?['b1'] ?? ''}');
+  late final b2 = TextEditingController(text: '${widget.row?['b2'] ?? ''}');
+  late final b3 = TextEditingController(text: '${widget.row?['b3'] ?? ''}');
+  String? error;
+
+  Future<void> _save() async {
+    try {
+      await Logic.saveRequirement(
+        id: widget.row?['id'] as int?,
+        courseNum: num_.text,
+        type: type,
+        b1: b1.text,
+        b2: type == 1 ? b2.text : (type == 3 ? b2.text : ''),
+        b3: type == 1 ? b3.text : '',
+      );
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      setState(() => error = errText(e));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: Text(widget.row == null ? 'إضافة متطلب' : 'تعديل متطلب'),
+        content: SizedBox(
+          width: 400,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: num_,
+              decoration: const InputDecoration(labelText: 'رمز المقرر'),
+            ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<int>(
+              value: type,
+              decoration: const InputDecoration(labelText: 'نوع المتطلب'),
+              items: [
+                for (final e in _typeLabels.entries)
+                  DropdownMenuItem(value: e.key, child: Text(e.value)),
+              ],
+              onChanged: (v) => setState(() => type = v ?? 1),
+            ),
+            const SizedBox(height: 6),
+            if (type == 1) ...[
+              TextField(controller: b1, decoration: const InputDecoration(labelText: 'مقرر سابق 1')),
+              TextField(controller: b2, decoration: const InputDecoration(labelText: 'مقرر سابق 2 (اختياري)')),
+              TextField(controller: b3, decoration: const InputDecoration(labelText: 'مقرر سابق 3 (اختياري)')),
+            ],
+            if (type == 2)
+              TextField(
+                controller: b1,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'الحد الأدنى للساعات'),
+              ),
+            if (type == 3) ...[
+              TextField(controller: b1, decoration: const InputDecoration(labelText: 'رمز المقرر السابق')),
+              TextField(
+                controller: b2,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'الحد الأدنى للساعات'),
+              ),
+            ],
+            if (error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Text(error!, style: TextStyle(color: Colors.red.shade800)),
+              ),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: _save, child: const Text('حفظ')),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------- المقررات المشتركة ----------
+
+class SharedPage extends StatefulWidget {
+  final VoidCallback onChanged;
+  const SharedPage({super.key, required this.onChanged});
+  @override
+  State<SharedPage> createState() => _SharedPageState();
+}
+
+class _SharedPageState extends State<SharedPage> {
+  List<Map<String, Object?>> rows = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    rows = await Logic.sharedList();
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _add() async {
+    final num_ = TextEditingController();
+    final name = TextEditingController();
+    String? error;
+    await showDialog(
+      context: context,
+      builder: (d) => StatefulBuilder(
+        builder: (d, setS) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Text('إضافة مقرر مشترك'),
+            content: SizedBox(
+              width: 380,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                TextField(controller: num_, decoration: const InputDecoration(labelText: 'رمز المقرر')),
+                TextField(
+                    controller: name,
+                    decoration: const InputDecoration(
+                        labelText: 'اسم المقرر (يُؤخذ من البيانات إن تُرك فارغًا)')),
+                if (error != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(error!, style: TextStyle(color: Colors.red.shade800)),
+                  ),
+              ]),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(d), child: const Text('إلغاء')),
+              FilledButton(
+                onPressed: () async {
+                  try {
+                    await Logic.addShared(num_.text, name.text);
+                    if (d.mounted) Navigator.pop(d);
+                  } catch (e) {
+                    setS(() => error = errText(e));
+                  }
+                },
+                child: const Text('إضافة'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await _load();
+    widget.onChanged();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      pageTitle('المقررات المشتركة', actions: [
+        FilledButton.icon(onPressed: _add, icon: const Icon(Icons.add), label: const Text('إضافة مقرر')),
+      ]),
+      const Padding(
+        padding: EdgeInsets.only(bottom: 12),
+        child: Text('تُحسب أعداد هذه المقررات من طلاب كل الاختصاصات في الملف المفعّل.',
+            style: TextStyle(color: Colors.black54)),
+      ),
+      Expanded(
+        child: rows.isEmpty
+            ? empty('لا توجد مقررات مشتركة.')
+            : tableCard(const [
+                DataColumn(label: Text('الرمز')),
+                DataColumn(label: Text('المقرر')),
+                DataColumn(label: Text('')),
+              ], [
+                for (final r in rows)
+                  DataRow(cells: [
+                    DataCell(Text('${r['course_num']}')),
+                    DataCell(Text('${r['course_name'] ?? ''}')),
+                    DataCell(IconButton(
+                      tooltip: 'حذف',
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: () async {
+                        await Logic.deleteShared(r['id'] as int);
+                        await _load();
+                        widget.onChanged();
+                      },
+                    )),
+                  ]),
+              ]),
+      ),
+    ]);
+  }
+}
+
+// ---------- الخريجون ----------
+
+class GraduatesPage extends StatefulWidget {
+  const GraduatesPage({super.key});
+  @override
+  State<GraduatesPage> createState() => _GraduatesPageState();
+}
+
+class _GraduatesPageState extends State<GraduatesPage> {
+  final hours = TextEditingController(text: '150');
+  List<Map<String, Object?>> rows = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    rows = await Logic.graduates(int.tryParse(hours.text) ?? 150);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _export() async {
+    final path = await exportXlsx(
+      suggestedName: 'الخريجون المحتملون.xlsx',
+      headers: const ['الرقم الجامعي', 'الاسم', 'الساعات', 'ساعات المتبقي', 'المقررات المتبقية'],
+      rows: [
+        for (final r in rows)
+          [r['student_id'], r['student_name'], r['total_hours'], r['remaining_credit'], r['remaining_courses']]
+      ],
+    );
+    if (path != null && mounted) toast(context, 'تم الحفظ: $path');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      pageTitle('الخريجون المحتملون', actions: [
+        OutlinedButton.icon(
+          onPressed: rows.isEmpty ? null : _export,
+          icon: const Icon(Icons.download),
+          label: const Text('تصدير Excel'),
+        ),
+      ]),
+      Row(children: [
+        SizedBox(
+          width: 220,
+          child: TextField(
+            controller: hours,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'الحد الأدنى للساعات',
+              filled: true,
+              fillColor: Colors.white,
+              border: OutlineInputBorder(),
+            ),
+            onChanged: (_) => _load(),
+          ),
+        ),
+        const SizedBox(width: 16),
+        Text('${rows.length} طالبًا'),
+      ]),
+      const SizedBox(height: 12),
+      Expanded(
+        child: rows.isEmpty
+            ? empty('لا يوجد طلاب بهذا الحد.')
+            : tableCard(const [
+                DataColumn(label: Text('الرقم الجامعي')),
+                DataColumn(label: Text('الاسم')),
+                DataColumn(label: Text('الساعات'), numeric: true),
+                DataColumn(label: Text('المتبقي'), numeric: true),
+                DataColumn(label: Text('المقررات المتبقية')),
+              ], [
+                for (final r in rows)
+                  DataRow(cells: [
+                    DataCell(Text('${r['student_id']}')),
+                    DataCell(Text('${r['student_name'] ?? ''}')),
+                    DataCell(Text(fmtNum(r['total_hours']))),
+                    DataCell(Text(fmtNum(r['remaining_credit']))),
+                    DataCell(SizedBox(
+                      width: 420,
+                      child: Text('${r['remaining_courses'] ?? ''}',
+                          maxLines: 2, overflow: TextOverflow.ellipsis),
+                    )),
+                  ]),
+              ]),
+      ),
+    ]);
+  }
+}
+
+// ---------- الإعدادات ----------
+
+class SettingsPage extends StatefulWidget {
+  final VoidCallback onChanged;
+  const SettingsPage({super.key, required this.onChanged});
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  List<String> majors = [];
+  String major = Logic.defaultMajor;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    major = await Logic.major();
+    majors = await Logic.majors();
+    if (!majors.contains(major)) majors = [major, ...majors];
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _setMajor(String? v) async {
+    if (v == null) return;
+    await AppDb.setSetting('major', v);
+    await busy(context, 'جارٍ إعادة الحساب…', () => Logic.recompute());
+    widget.onChanged();
+  }
+
+  Future<void> _backup() async {
+    final p = await AppDb.backup();
+    if (mounted) toast(context, 'تم حفظ النسخة: $p');
+  }
+
+  Future<void> _restore() async {
+    final pick = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['db'],
+      initialDirectory: AppDb.backupsDir,
+    );
+    final path = pick?.files.single.path;
+    if (path == null || !mounted) return;
+    if (!await confirm(context, 'استرجاع نسخة احتياطية',
+        'ستُستبدل كل البيانات الحالية بمحتوى النسخة المختارة. تؤخذ نسخة من الحالة الحالية قبل ذلك.',
+        ok: 'استرجاع')) {
+      return;
+    }
+    final ok = await busy(context, 'جارٍ الاسترجاع…', () async {
+      await AppDb.restore(path);
+      return true;
+    });
+    if (ok == true && mounted) {
+      toast(context, 'تم الاسترجاع.');
+      widget.onChanged();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(children: [
+      pageTitle('الإعدادات'),
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('الاختصاص المعتمد', style: TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 4),
+            const Text('تُحسب أعداد «مقررات الاختصاص» لطلاب هذا الاختصاص فقط.',
+                style: TextStyle(color: Colors.black54)),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: 360,
+              child: DropdownButtonFormField<String>(
+                value: major,
+                items: [for (final m in majors) DropdownMenuItem(value: m, child: Text(m))],
+                onChanged: _setMajor,
+              ),
+            ),
+          ]),
+        ),
+      ),
+      const SizedBox(height: 14),
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('النسخ الاحتياطي', style: TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 4),
+            Text('تؤخذ نسخة تلقائيًا قبل كل استيراد أو تفعيل أو حذف.\nالمجلد: ${AppDb.backupsDir}',
+                style: const TextStyle(color: Colors.black54)),
+            const SizedBox(height: 12),
+            Row(children: [
+              FilledButton.icon(
+                  onPressed: _backup,
+                  icon: const Icon(Icons.save_alt),
+                  label: const Text('نسخة احتياطية الآن')),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                  onPressed: _restore,
+                  icon: const Icon(Icons.restore),
+                  label: const Text('استرجاع من نسخة')),
+            ]),
+          ]),
+        ),
+      ),
+    ]);
+  }
+}
