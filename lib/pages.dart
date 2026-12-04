@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
@@ -5,6 +7,7 @@ import 'db.dart';
 import 'export.dart';
 import 'importer.dart';
 import 'logic.dart';
+import 'report.dart';
 
 // ---------- أدوات مشتركة ----------
 
@@ -70,6 +73,22 @@ Widget pageTitle(String t, {List<Widget> actions = const []}) => Padding(
         ...actions,
       ]),
     );
+
+/// يطلب من المستخدم مكان حفظ ملف PDF. null عند الإلغاء.
+Future<String?> pickPdfPath(String name) async {
+  final p = await FilePicker.platform.saveFile(
+    dialogTitle: 'حفظ تقرير PDF',
+    fileName: name,
+    type: FileType.custom,
+    allowedExtensions: ['pdf'],
+  );
+  if (p == null) return null;
+  return p.toLowerCase().endsWith('.pdf') ? p : '$p.pdf';
+}
+
+void openFile(String path) {
+  Process.start('explorer.exe', [path]); // يفتح بالبرنامج الافتراضي
+}
 
 Widget empty(String msg) => Center(
       child: Padding(
@@ -160,7 +179,15 @@ class _FilesPageState extends State<FilesPage> {
     final res = await busy(context, 'جارٍ الاستيراد والحساب…',
         () => Importer.importFile(path, year.text, sem.text));
     if (res != null && mounted) {
-      toast(context, 'تم استيراد ${res.rows} سجلًا. الاختصاص المعتمد: ${res.major}');
+      final n = await Logic.majorCount(res.major);
+      if (!mounted) return;
+      toast(
+        context,
+        n == 0
+            ? 'تم استيراد ${res.rows} سجلًا، لكن لا يوجد طلاب باختصاص «${res.major}». عدّل الاختصاص المعتمد من الإعدادات.'
+            : 'تم استيراد ${res.rows} سجلًا. الاختصاص المعتمد: ${res.major}',
+        error: n == 0,
+      );
       widget.onChanged();
     }
   }
@@ -255,6 +282,7 @@ class CoursesPage extends StatefulWidget {
 class _CoursesPageState extends State<CoursesPage> {
   bool shared = false;
   String q = '';
+  String major = '';
   List<Map<String, Object?>> rows = [];
 
   @override
@@ -264,8 +292,24 @@ class _CoursesPageState extends State<CoursesPage> {
   }
 
   Future<void> _load() async {
+    major = await Logic.major();
     rows = await Logic.courses(shared: shared, query: q);
     if (mounted) setState(() {});
+  }
+
+  Future<void> _pdf() async {
+    final path = await pickPdfPath(
+        shared ? 'تقرير المقررات المشتركة.pdf' : 'تقرير المقررات.pdf');
+    if (path == null || !mounted) return;
+    final ok = await busy(context, 'جارٍ إنشاء التقرير…', () async {
+      await writeCoursesPdf(path,
+          rows: rows, major: major, shared: shared);
+      return true;
+    });
+    if (ok == true && mounted) {
+      toast(context, 'تم حفظ التقرير: $path');
+      openFile(path);
+    }
   }
 
   Future<void> _export() async {
@@ -296,12 +340,23 @@ class _CoursesPageState extends State<CoursesPage> {
           },
         ),
         const SizedBox(width: 12),
+        FilledButton.icon(
+          onPressed: rows.isEmpty ? null : _pdf,
+          icon: const Icon(Icons.picture_as_pdf),
+          label: const Text('تقرير PDF'),
+        ),
+        const SizedBox(width: 8),
         OutlinedButton.icon(
           onPressed: rows.isEmpty ? null : _export,
           icon: const Icon(Icons.download),
           label: const Text('تصدير Excel'),
         ),
       ]),
+      Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Text('الاختصاص المعتمد: $major',
+            style: const TextStyle(color: Colors.black54)),
+      ),
       SizedBox(
         width: 360,
         child: TextField(
@@ -365,6 +420,7 @@ class CourseStudentsDialog extends StatefulWidget {
 
 class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
   bool actualOnly = true;
+  String major = '';
   List<Map<String, Object?>> rows = [];
 
   @override
@@ -374,36 +430,63 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
   }
 
   Future<void> _load() async {
-    rows = await Logic.students(widget.courseNum,
+    major = await Logic.major();
+    final r = await Logic.students(widget.courseNum,
         actualOnly: actualOnly, shared: widget.shared);
+    rows = sortByYear(r);
     if (mounted) setState(() {});
   }
 
   Future<void> _export() async {
     final path = await exportXlsx(
       suggestedName: '${widget.courseNum} ${actualOnly ? 'الفعلي' : 'الكلي'}.xlsx',
-      headers: const ['الرقم الجامعي', 'الاسم', 'السنة', 'الاختصاص', 'الساعات'],
+      headers: const ['الرقم الجامعي', 'الاسم', 'السنة الدراسية', 'الاختصاص', 'الساعات'],
       rows: [
         for (final r in rows)
-          [r['student_id'], r['student_name'], r['class_rank'], r['last_major'], r['total_hours']]
+          [r['student_id'], r['student_name'], yearLabel(r['class_rank']), r['last_major'], r['total_hours']]
       ],
     );
     if (path != null && mounted) toast(context, 'تم الحفظ: $path');
   }
 
+  Future<void> _pdf() async {
+    final path = await pickPdfPath(
+        '${widget.courseNum} ${actualOnly ? 'الفعلي' : 'الكلي'}.pdf');
+    if (path == null || !mounted) return;
+    final ok = await busy(context, 'جارٍ إنشاء التقرير…', () async {
+      await writeCourseStudentsPdf(path,
+          courseNum: widget.courseNum,
+          courseName: widget.courseName,
+          actualOnly: actualOnly,
+          rows: rows,
+          major: major,
+          shared: widget.shared);
+      return true;
+    });
+    if (ok == true && mounted) {
+      toast(context, 'تم حفظ التقرير: $path');
+      openFile(path);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final stats = yearStats(rows);
     return Directionality(
       textDirection: TextDirection.rtl,
       child: Dialog(
         child: SizedBox(
-          width: 820,
-          height: 560,
+          width: 900,
+          height: 620,
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('${widget.courseNum} — ${widget.courseName}',
-                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+              Row(children: [
+                Expanded(
+                  child: Text('${widget.courseNum} — ${widget.courseName}',
+                      style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                ),
+              ]),
               const SizedBox(height: 10),
               Row(children: [
                 SegmentedButton<bool>(
@@ -417,16 +500,34 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
                     _load();
                   },
                 ),
-                const SizedBox(width: 12),
-                Text('${rows.length} طالبًا'),
                 const Spacer(),
+                FilledButton.icon(
+                  onPressed: rows.isEmpty ? null : _pdf,
+                  icon: const Icon(Icons.picture_as_pdf),
+                  label: const Text('PDF'),
+                ),
+                const SizedBox(width: 8),
                 OutlinedButton.icon(
                   onPressed: rows.isEmpty ? null : _export,
                   icon: const Icon(Icons.download),
-                  label: const Text('تصدير'),
+                  label: const Text('Excel'),
                 ),
                 const SizedBox(width: 8),
                 TextButton(onPressed: () => Navigator.pop(context), child: const Text('إغلاق')),
+              ]),
+              const SizedBox(height: 10),
+              // إحصائية عدد الطلاب في كل سنة دراسية
+              Wrap(spacing: 8, runSpacing: 6, children: [
+                Chip(
+                  label: Text('المجموع: ${rows.length}',
+                      style: const TextStyle(fontWeight: FontWeight.w700)),
+                  visualDensity: VisualDensity.compact,
+                ),
+                for (final e in stats)
+                  Chip(
+                    label: Text('${e.key}: ${e.value}'),
+                    visualDensity: VisualDensity.compact,
+                  ),
               ]),
               const SizedBox(height: 10),
               Expanded(
@@ -435,7 +536,7 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
                     : tableCard(const [
                         DataColumn(label: Text('الرقم الجامعي')),
                         DataColumn(label: Text('الاسم')),
-                        DataColumn(label: Text('السنة')),
+                        DataColumn(label: Text('السنة الدراسية')),
                         DataColumn(label: Text('الاختصاص')),
                         DataColumn(label: Text('الساعات'), numeric: true),
                       ], [
@@ -443,7 +544,7 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
                           DataRow(cells: [
                             DataCell(Text('${r['student_id']}')),
                             DataCell(Text('${r['student_name'] ?? ''}')),
-                            DataCell(Text('${r['class_rank'] ?? ''}')),
+                            DataCell(Text(yearLabel(r['class_rank']))),
                             DataCell(Text('${r['last_major'] ?? ''}')),
                             DataCell(Text(fmtNum(r['total_hours']))),
                           ]),
@@ -785,6 +886,23 @@ class _GraduatesPageState extends State<GraduatesPage> {
     if (mounted) setState(() {});
   }
 
+  Future<void> _pdf() async {
+    final major = await Logic.major();
+    final path = await pickPdfPath('تقرير الخريجين.pdf');
+    if (path == null || !mounted) return;
+    final ok = await busy(context, 'جارٍ إنشاء التقرير…', () async {
+      await writeGraduatesPdf(path,
+          rows: rows,
+          minHours: int.tryParse(hours.text) ?? 150,
+          major: major);
+      return true;
+    });
+    if (ok == true && mounted) {
+      toast(context, 'تم حفظ التقرير: $path');
+      openFile(path);
+    }
+  }
+
   Future<void> _export() async {
     final path = await exportXlsx(
       suggestedName: 'الخريجون المحتملون.xlsx',
@@ -801,6 +919,12 @@ class _GraduatesPageState extends State<GraduatesPage> {
   Widget build(BuildContext context) {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       pageTitle('الخريجون المحتملون', actions: [
+        FilledButton.icon(
+          onPressed: rows.isEmpty ? null : _pdf,
+          icon: const Icon(Icons.picture_as_pdf),
+          label: const Text('تقرير PDF'),
+        ),
+        const SizedBox(width: 8),
         OutlinedButton.icon(
           onPressed: rows.isEmpty ? null : _export,
           icon: const Icon(Icons.download),
@@ -864,8 +988,9 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  List<String> majors = [];
-  String major = Logic.defaultMajor;
+  final majorCtrl = TextEditingController();
+  List<Map<String, Object?>> found = [];
+  String current = '';
 
   @override
   void initState() {
@@ -874,16 +999,30 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _load() async {
-    major = await Logic.major();
-    majors = await Logic.majors();
-    if (!majors.contains(major)) majors = [major, ...majors];
+    current = await Logic.major();
+    majorCtrl.text = current;
+    found = await Logic.majorsWithCount();
     if (mounted) setState(() {});
   }
 
-  Future<void> _setMajor(String? v) async {
-    if (v == null) return;
-    await AppDb.setSetting('major', v);
+  Future<void> _applyMajor() async {
+    final m = majorCtrl.text.trim();
+    if (m.isEmpty) {
+      toast(context, 'اكتب اسم الاختصاص أولًا.', error: true);
+      return;
+    }
+    await AppDb.setSetting('major', m);
     await busy(context, 'جارٍ إعادة الحساب…', () => Logic.recompute());
+    final n = await Logic.majorCount(m);
+    if (!mounted) return;
+    setState(() => current = m);
+    toast(
+      context,
+      n == 0
+          ? 'اعتُمد «$m» لكن لا يوجد طلاب بهذا الاسم في الملف الحالي. تأكد من كتابته مطابقًا لعمود LAST_MAJOR.'
+          : 'تم اعتماد الاختصاص «$m» ($n طالبًا).',
+      error: n == 0,
+    );
     widget.onChanged();
   }
 
@@ -925,17 +1064,40 @@ class _SettingsPageState extends State<SettingsPage> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             const Text('الاختصاص المعتمد', style: TextStyle(fontWeight: FontWeight.w700)),
             const SizedBox(height: 4),
-            const Text('تُحسب أعداد «مقررات الاختصاص» لطلاب هذا الاختصاص فقط.',
+            const Text(
+                'اكتب اسم الاختصاص كما هو في عمود LAST_MAJOR. تُحسب أعداد «مقررات الاختصاص» لطلابه فقط، '
+                'وهذا يسمح برفع ملف فيه عدة اختصاصات وتحديد المطلوب منها.',
                 style: TextStyle(color: Colors.black54)),
-            const SizedBox(height: 10),
-            SizedBox(
-              width: 360,
-              child: DropdownButtonFormField<String>(
-                value: major,
-                items: [for (final m in majors) DropdownMenuItem(value: m, child: Text(m))],
-                onChanged: _setMajor,
+            const SizedBox(height: 12),
+            Row(children: [
+              SizedBox(
+                width: 380,
+                child: TextField(
+                  controller: majorCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'اسم الاختصاص',
+                    border: OutlineInputBorder(),
+                  ),
+                  onSubmitted: (_) => _applyMajor(),
+                ),
               ),
-            ),
+              const SizedBox(width: 10),
+              FilledButton(onPressed: _applyMajor, child: const Text('اعتماد')),
+            ]),
+            const SizedBox(height: 6),
+            Text('المعتمد حاليًا: $current', style: const TextStyle(color: Colors.black54)),
+            if (found.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              const Text('الاختصاصات الموجودة في الملف الحالي (اضغط على اسم لنسخه إلى الحقل):'),
+              const SizedBox(height: 6),
+              Wrap(spacing: 8, runSpacing: 6, children: [
+                for (final f in found)
+                  ActionChip(
+                    label: Text('${f['m']}  (${f['c']})'),
+                    onPressed: () => setState(() => majorCtrl.text = '${f['m']}'),
+                  ),
+              ]),
+            ],
           ]),
         ),
       ),
