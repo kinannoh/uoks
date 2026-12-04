@@ -214,8 +214,10 @@ class Importer {
     if (f.existsSync()) f.deleteSync();
   }
 
-  /// الاختصاص الأكثر تكرارًا في الملف يصبح الاختصاص المعتمد.
+  /// أول استيراد فقط: الاختصاص الأكثر تكرارًا يصبح المعتمد. بعدها يحدده المستخدم من الإعدادات.
   static Future<String> _detectMajor() async {
+    final cur = await AppDb.getSetting('major');
+    if (cur != null && cur.trim().isNotEmpty) return cur;
     final r = await AppDb.db.rawQuery(
         'SELECT last_major m, COUNT(*) c FROM student_data GROUP BY last_major ORDER BY c DESC LIMIT 1');
     final m = r.isEmpty ? Logic.defaultMajor : (r.first['m'] as String);
