@@ -4,6 +4,8 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'seed.dart';
+
 // ===== SCHEMA-BEGIN =====
 const List<String> kSchema = [
   '''
@@ -75,6 +77,8 @@ class AppDb {
   static late String uploadsDir;
   static late String backupsDir;
   static late String dbPath;
+  /// صحيح إن زُرعت المتطلبات الافتراضية في هذا التشغيل (فيُعاد الحساب).
+  static bool justSeeded = false;
 
   static Future<void> init() async {
     sqfliteFfiInit();
@@ -90,6 +94,27 @@ class AppDb {
     await _open();
   }
 
+  /// يزرع متطلبات المقررات من uok.sql مرة واحدة فقط، إن كان الجدول فارغًا.
+  static Future<void> _seedOnce() async {
+    if (await getSetting('seeded_requirements') != null) return;
+    final r = await db.rawQuery('SELECT COUNT(*) AS c FROM course_requirements');
+    if (((r.first['c'] as int?) ?? 0) == 0) {
+      final b = db.batch();
+      for (final row in kSeedRequirements) {
+        b.insert('course_requirements', {
+          'course_num': row[0],
+          'req_type': row[1],
+          'b1': row[2],
+          'b2': row[3],
+          'b3': row[4],
+        });
+      }
+      await b.commit(noResult: true);
+      justSeeded = true;
+    }
+    await setSetting('seeded_requirements', '1');
+  }
+
   static Future<void> _open() async {
     db = await databaseFactory.openDatabase(
       dbPath,
@@ -102,6 +127,10 @@ class AppDb {
         },
       ),
     );
+    for (final s in kSchema) {
+      await db.execute(s); // ترقية هادئة: ينشئ ما ينقص فقط
+    }
+    await _seedOnce();
   }
 
   /// نسخة احتياطية من ملف قاعدة البيانات. تُرجع مسار النسخة.
@@ -123,9 +152,6 @@ class AppDb {
     await db.close();
     await File(path).copy(dbPath);
     await _open();
-    for (final s in kSchema) {
-      await db.execute(s);
-    }
   }
 
   static Future<String?> getSetting(String k) async {
