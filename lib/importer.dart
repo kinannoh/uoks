@@ -32,9 +32,26 @@ String _cell(Data? c) {
     final d = v.value;
     return d == d.truncateToDouble() ? d.toInt().toString() : d.toString();
   }
-  final dynamic t = (v as dynamic).value;
-  final s = t is String ? t : (t as dynamic).toPlainText();
-  return s.toString().trim();
+  return _spanText((v as dynamic).value).trim();
+}
+
+/// يستخرج النص من String أو من TextSpan الخاص بمكتبة excel (نص + أبناء).
+String _spanText(dynamic t) {
+  if (t == null) return '';
+  if (t is String) return t;
+  try {
+    final dynamic own = t.text;
+    final dynamic kids = t.children;
+    var out = own is String ? own : '';
+    if (kids is List) {
+      for (final k in kids) {
+        out += _spanText(k);
+      }
+    }
+    return out;
+  } catch (_) {
+    return t.toString();
+  }
 }
 
 class ImportResult {
