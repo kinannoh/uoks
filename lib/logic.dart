@@ -29,14 +29,14 @@ SELECT s.course_num,
        COUNT(DISTINCT CASE WHEN {OK} THEN s.student_id END)
 FROM student_data s
 LEFT JOIN course_requirements r ON r.course_num = s.course_num
-WHERE (? IS NULL OR s.last_major = ?) {EXTRA}
+WHERE (? IS NULL OR LOWER(TRIM(s.last_major)) = LOWER(TRIM(?))) {EXTRA}
 GROUP BY s.course_num''';
 
 const String kStudentsTemplate = '''
 SELECT DISTINCT s.student_id, s.student_name, s.class_rank, s.last_major, s.total_hours
 FROM student_data s
 LEFT JOIN course_requirements r ON r.course_num = s.course_num
-WHERE s.course_num = ? AND (? IS NULL OR s.last_major = ?) AND {OK}
+WHERE s.course_num = ? AND (? IS NULL OR LOWER(TRIM(s.last_major)) = LOWER(TRIM(?))) AND {OK}
 ORDER BY s.student_name''';
 
 const String kGraduatesSql = '''
@@ -46,7 +46,7 @@ SELECT student_id,
        SUM(COALESCE(cr, 0)) AS remaining_credit,
        GROUP_CONCAT(course_num || ' - ' || COALESCE(course_name, '') || ' - ' || COALESCE(cr, 0) || ' س', ' | ') AS remaining_courses
 FROM student_data
-WHERE total_hours >= ? AND (? IS NULL OR last_major = ?)
+WHERE total_hours >= ? AND (? IS NULL OR LOWER(TRIM(last_major)) = LOWER(TRIM(?)))
 GROUP BY student_id
 ORDER BY student_name''';
 // ===== SQL-END =====
@@ -102,11 +102,18 @@ class Logic {
     return AppDb.db.rawQuery(kGraduatesSql, [minHours, m, m]);
   }
 
-  static Future<List<String>> majors() async {
+  /// عدد الطلاب المختلفين الذين اختصاصهم يطابق النص (دون حساسية لحالة الأحرف).
+  static Future<int> majorCount(String m) async {
     final r = await AppDb.db.rawQuery(
-        'SELECT DISTINCT last_major AS m FROM student_data WHERE last_major IS NOT NULL ORDER BY 1');
-    return r.map((e) => e['m'] as String).toList();
+        'SELECT COUNT(DISTINCT student_id) AS c FROM student_data WHERE LOWER(TRIM(last_major)) = LOWER(TRIM(?))',
+        [m]);
+    return (r.first['c'] as int?) ?? 0;
   }
+
+  /// الاختصاصات الموجودة في الملف الحالي مع عدد طلاب كل منها.
+  static Future<List<Map<String, Object?>>> majorsWithCount() =>
+      AppDb.db.rawQuery(
+          "SELECT last_major AS m, COUNT(DISTINCT student_id) AS c FROM student_data WHERE last_major IS NOT NULL AND last_major <> '' GROUP BY last_major ORDER BY c DESC");
 
   // ---- المتطلبات ----
   static Future<List<Map<String, Object?>>> requirements() =>
@@ -197,4 +204,50 @@ String fmtNum(Object? v) {
     return v == v.truncate() ? v.truncate().toString() : v.toStringAsFixed(2);
   }
   return v.toString();
+}
+
+
+const _yearNames = {
+  1: 'الأولى',
+  2: 'الثانية',
+  3: 'الثالثة',
+  4: 'الرابعة',
+  5: 'الخامسة',
+  6: 'السادسة',
+};
+
+/// رقم السنة من نص مثل "Year 3" (999 إن لم يوجد رقم).
+int yearNum(Object? rank) {
+  final m = RegExp(r'\d+').firstMatch('${rank ?? ''}');
+  return m == null ? 999 : int.parse(m.group(0)!);
+}
+
+String yearLabel(Object? rank) {
+  final n = yearNum(rank);
+  if (n == 999) return '${rank ?? ''}'.trim().isEmpty ? 'غير محدد' : '$rank';
+  return 'السنة ${_yearNames[n] ?? n}';
+}
+
+/// ترتيب الطلاب حسب السنة ثم الاسم.
+List<Map<String, Object?>> sortByYear(List<Map<String, Object?>> rows) {
+  final out = [...rows];
+  out.sort((a, b) {
+    final y = yearNum(a['class_rank']).compareTo(yearNum(b['class_rank']));
+    if (y != 0) return y;
+    return '${a['student_name'] ?? ''}'.compareTo('${b['student_name'] ?? ''}');
+  });
+  return out;
+}
+
+/// عدد الطلاب في كل سنة دراسية، مرتبًا من الأولى.
+List<MapEntry<String, int>> yearStats(List<Map<String, Object?>> rows) {
+  final count = <int, int>{};
+  final label = <int, String>{};
+  for (final r in rows) {
+    final n = yearNum(r['class_rank']);
+    count[n] = (count[n] ?? 0) + 1;
+    label[n] = yearLabel(r['class_rank']);
+  }
+  final keys = count.keys.toList()..sort();
+  return [for (final k in keys) MapEntry(label[k]!, count[k]!)];
 }
