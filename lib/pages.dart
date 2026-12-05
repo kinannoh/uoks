@@ -283,6 +283,9 @@ class _CoursesPageState extends State<CoursesPage> {
   bool shared = false;
   String q = '';
   String major = '';
+  bool hasPlan = false;
+  bool forcePlan = false; // تفعيل الفصل والمستوى لاختصاص ليس له خطة بعد
+  bool onlyMissing = false;
   List<Map<String, Object?>> rows = [];
 
   @override
@@ -291,8 +294,34 @@ class _CoursesPageState extends State<CoursesPage> {
     _load();
   }
 
+  String _plan(Object? v) => v == null ? '—' : '$v';
+
+  bool get showPlan => hasPlan || forcePlan;
+
+  /// المقررات المعروضة (مع مرشّح «بدون فصل أو مستوى»).
+  List<Map<String, Object?>> get shown => showPlan && onlyMissing
+      ? rows.where((r) => r['level'] == null).toList()
+      : rows;
+
+  Future<void> _editPlan(Map<String, Object?> r) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => _PlanDialog(
+        courseNum: '${r['course_num']}',
+        courseName: '${r['course_name'] ?? ''}',
+        semester: r['semester'] as int?,
+        level: r['level'] as int?,
+      ),
+    );
+    if (saved == true) {
+      forcePlan = false;
+      await _load();
+    }
+  }
+
   Future<void> _load() async {
     major = await Logic.major();
+    hasPlan = await Logic.hasPlan();
     rows = await Logic.courses(shared: shared, query: q);
     if (mounted) setState(() {});
   }
@@ -303,7 +332,7 @@ class _CoursesPageState extends State<CoursesPage> {
     if (path == null || !mounted) return;
     final ok = await busy(context, 'جارٍ إنشاء التقرير…', () async {
       await writeCoursesPdf(path,
-          rows: rows, major: major, shared: shared);
+          rows: shown, major: major, shared: shared, withPlan: showPlan);
       return true;
     });
     if (ok == true && mounted) {
@@ -315,10 +344,24 @@ class _CoursesPageState extends State<CoursesPage> {
   Future<void> _export() async {
     final path = await exportXlsx(
       suggestedName: shared ? 'المقررات المشتركة.xlsx' : 'المقررات.xlsx',
-      headers: const ['رمز المقرر', 'اسم المقرر', 'العدد الكلي', 'العدد الفعلي'],
+      headers: [
+        'رمز المقرر',
+        'اسم المقرر',
+        if (showPlan) 'الفصل',
+        if (showPlan) 'المستوى',
+        'العدد الكلي',
+        'العدد الفعلي',
+      ],
       rows: [
-        for (final r in rows)
-          [r['course_num'], r['course_name'], r['total_students'], r['actual_students']]
+        for (final r in shown)
+          [
+            r['course_num'],
+            r['course_name'],
+            if (showPlan) r['semester'],
+            if (showPlan) r['level'],
+            r['total_students'],
+            r['actual_students'],
+          ]
       ],
     );
     if (path != null && mounted) toast(context, 'تم الحفظ: $path');
@@ -341,13 +384,13 @@ class _CoursesPageState extends State<CoursesPage> {
         ),
         const SizedBox(width: 12),
         FilledButton.icon(
-          onPressed: rows.isEmpty ? null : _pdf,
+          onPressed: shown.isEmpty ? null : _pdf,
           icon: const Icon(Icons.picture_as_pdf),
           label: const Text('تقرير PDF'),
         ),
         const SizedBox(width: 8),
         OutlinedButton.icon(
-          onPressed: rows.isEmpty ? null : _export,
+          onPressed: shown.isEmpty ? null : _export,
           icon: const Icon(Icons.download),
           label: const Text('تصدير Excel'),
         ),
@@ -373,19 +416,41 @@ class _CoursesPageState extends State<CoursesPage> {
           },
         ),
       ),
+      const SizedBox(height: 8),
+      Row(children: [
+        if (showPlan) ...[
+          FilterChip(
+            label: Text(
+                'بدون فصل أو مستوى (${rows.where((r) => r['level'] == null).length})'),
+            selected: onlyMissing,
+            onSelected: (v) => setState(() => onlyMissing = v),
+          ),
+          const SizedBox(width: 12),
+          const Text('اضغط أيقونة القلم في آخر السطر لتحديد الفصل والمستوى.',
+              style: TextStyle(color: Colors.black54)),
+        ] else
+          OutlinedButton.icon(
+            onPressed: () => setState(() => forcePlan = true),
+            icon: const Icon(Icons.edit_calendar_outlined),
+            label: const Text('إضافة الفصل والمستوى'),
+          ),
+      ]),
       const SizedBox(height: 12),
       Expanded(
-        child: rows.isEmpty
+        child: shown.isEmpty
             ? empty(q.isEmpty
                 ? 'لا توجد بيانات. استورد ملفًا من صفحة «الملفات».'
                 : 'لا توجد نتائج مطابقة.')
-            : tableCard(const [
-                DataColumn(label: Text('الرمز')),
-                DataColumn(label: Text('المقرر')),
-                DataColumn(label: Text('الكلي'), numeric: true),
-                DataColumn(label: Text('الفعلي'), numeric: true),
+            : tableCard([
+                const DataColumn(label: Text('الرمز')),
+                const DataColumn(label: Text('المقرر')),
+                if (showPlan) const DataColumn(label: Text('الفصل')),
+                if (showPlan) const DataColumn(label: Text('المستوى')),
+                const DataColumn(label: Text('الكلي'), numeric: true),
+                const DataColumn(label: Text('الفعلي'), numeric: true),
+                if (showPlan) const DataColumn(label: Text('')),
               ], [
-                for (final r in rows)
+                for (final r in shown)
                   DataRow(
                     onSelectChanged: (_) => showDialog(
                       context: context,
@@ -395,14 +460,25 @@ class _CoursesPageState extends State<CoursesPage> {
                         shared: shared,
                         total: (r['total_students'] as num?)?.toInt() ?? 0,
                         actual: (r['actual_students'] as num?)?.toInt() ?? 0,
+                        plan: showPlan && r['level'] != null
+                            ? 'الفصل ${r['semester']} — المستوى ${r['level']}'
+                            : null,
                       ),
                     ),
                     cells: [
                       DataCell(Text('${r['course_num']}')),
                       DataCell(Text('${r['course_name'] ?? ''}')),
+                      if (showPlan) DataCell(Text(_plan(r['semester']))),
+                      if (showPlan) DataCell(Text(_plan(r['level']))),
                       DataCell(Text('${r['total_students']}')),
                       DataCell(Text('${r['actual_students']}',
                           style: const TextStyle(fontWeight: FontWeight.w700))),
+                      if (showPlan)
+                        DataCell(IconButton(
+                          tooltip: 'تعديل الفصل والمستوى',
+                          icon: const Icon(Icons.edit_outlined),
+                          onPressed: () => _editPlan(r),
+                        )),
                     ],
                   ),
               ]),
@@ -411,10 +487,94 @@ class _CoursesPageState extends State<CoursesPage> {
   }
 }
 
+class _PlanDialog extends StatefulWidget {
+  final String courseNum, courseName;
+  final int? semester, level;
+  const _PlanDialog({
+    required this.courseNum,
+    required this.courseName,
+    this.semester,
+    this.level,
+  });
+  @override
+  State<_PlanDialog> createState() => _PlanDialogState();
+}
+
+class _PlanDialogState extends State<_PlanDialog> {
+  late int semester = widget.semester ?? 1;
+  late final level = TextEditingController(text: widget.level?.toString() ?? '');
+  String? error;
+
+  Future<void> _save() async {
+    final lv = int.tryParse(level.text.trim());
+    if (lv == null) {
+      setState(() => error = 'أدخل المستوى كرقم صحيح');
+      return;
+    }
+    try {
+      await Logic.savePlan(widget.courseNum, semester, lv);
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      setState(() => error = errText(e));
+    }
+  }
+
+  Future<void> _clear() async {
+    await Logic.deletePlan(widget.courseNum);
+    if (mounted) Navigator.pop(context, true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: Text('${widget.courseNum} — ${widget.courseName}'),
+        content: SizedBox(
+          width: 360,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            DropdownButtonFormField<int>(
+              value: semester,
+              decoration: const InputDecoration(labelText: 'الفصل'),
+              items: const [
+                DropdownMenuItem(value: 1, child: Text('1')),
+                DropdownMenuItem(value: 2, child: Text('2')),
+                DropdownMenuItem(value: 3, child: Text('3 (صيفي)')),
+              ],
+              onChanged: (v) => setState(() => semester = v ?? 1),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: level,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'المستوى (رقم)'),
+              onSubmitted: (_) => _save(),
+            ),
+            if (error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Text(error!, style: TextStyle(color: Colors.red.shade800)),
+              ),
+          ]),
+        ),
+        actions: [
+          if (widget.level != null)
+            TextButton(onPressed: _clear, child: const Text('حذف')),
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('إلغاء')),
+          FilledButton(onPressed: _save, child: const Text('حفظ')),
+        ],
+      ),
+    );
+  }
+}
+
 class CourseStudentsDialog extends StatefulWidget {
   final String courseNum, courseName;
   final bool shared;
   final int total, actual;
+  final String? plan; // مثل: الفصل 2 — المستوى 4
   const CourseStudentsDialog({
     super.key,
     required this.courseNum,
@@ -422,6 +582,7 @@ class CourseStudentsDialog extends StatefulWidget {
     required this.shared,
     required this.total,
     required this.actual,
+    this.plan,
   });
   @override
   State<CourseStudentsDialog> createState() => _CourseStudentsDialogState();
@@ -511,7 +672,7 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
                   style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
               const SizedBox(height: 4),
               Text(
-                'الاختصاص المعتمد: $major   |   العدد الكلي للمقرر: ${widget.total}   |   العدد الفعلي: ${widget.actual}',
+                'الاختصاص المعتمد: $major   |   ${widget.plan == null ? '' : '${widget.plan}   |   '}العدد الكلي للمقرر: ${widget.total}   |   العدد الفعلي: ${widget.actual}',
                 style: const TextStyle(color: Colors.black54),
               ),
               const SizedBox(height: 10),
