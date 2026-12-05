@@ -393,6 +393,8 @@ class _CoursesPageState extends State<CoursesPage> {
                         courseNum: r['course_num'] as String,
                         courseName: '${r['course_name'] ?? ''}',
                         shared: shared,
+                        total: (r['total_students'] as num?)?.toInt() ?? 0,
+                        actual: (r['actual_students'] as num?)?.toInt() ?? 0,
                       ),
                     ),
                     cells: [
@@ -412,14 +414,22 @@ class _CoursesPageState extends State<CoursesPage> {
 class CourseStudentsDialog extends StatefulWidget {
   final String courseNum, courseName;
   final bool shared;
-  const CourseStudentsDialog(
-      {super.key, required this.courseNum, required this.courseName, required this.shared});
+  final int total, actual;
+  const CourseStudentsDialog({
+    super.key,
+    required this.courseNum,
+    required this.courseName,
+    required this.shared,
+    required this.total,
+    required this.actual,
+  });
   @override
   State<CourseStudentsDialog> createState() => _CourseStudentsDialogState();
 }
 
 class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
   bool actualOnly = true;
+  bool yearsSet = false;
   String major = '';
   List<Map<String, Object?>> rows = [];
 
@@ -431,6 +441,7 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
 
   Future<void> _load() async {
     major = await Logic.major();
+    yearsSet = (await Logic.yearThresholds(major)).isNotEmpty;
     final r = await Logic.students(widget.courseNum,
         actualOnly: actualOnly, shared: widget.shared);
     rows = sortByYear(r);
@@ -440,10 +451,22 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
   Future<void> _export() async {
     final path = await exportXlsx(
       suggestedName: '${widget.courseNum} ${actualOnly ? 'الفعلي' : 'الكلي'}.xlsx',
-      headers: const ['الرقم الجامعي', 'الاسم', 'السنة الدراسية', 'الاختصاص', 'الساعات'],
+      headers: [
+        'الرقم الجامعي',
+        'الاسم',
+        'الساعات الكلية',
+        'السنة الدراسية',
+        if (widget.shared) 'الاختصاص',
+      ],
       rows: [
         for (final r in rows)
-          [r['student_id'], r['student_name'], yearLabel(r['class_rank']), r['last_major'], r['total_hours']]
+          [
+            r['student_id'],
+            r['student_name'],
+            r['total_hours'],
+            rowYearLabel(r),
+            if (widget.shared) r['last_major'],
+          ]
       ],
     );
     if (path != null && mounted) toast(context, 'تم الحفظ: $path');
@@ -460,7 +483,10 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
           actualOnly: actualOnly,
           rows: rows,
           major: major,
-          shared: widget.shared);
+          shared: widget.shared,
+          total: widget.total,
+          actual: widget.actual,
+          yearsSet: yearsSet);
       return true;
     });
     if (ok == true && mounted) {
@@ -477,16 +503,17 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
       child: Dialog(
         child: SizedBox(
           width: 900,
-          height: 620,
+          height: 640,
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                Expanded(
-                  child: Text('${widget.courseNum} — ${widget.courseName}',
-                      style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-                ),
-              ]),
+              Text('${widget.courseNum} — ${widget.courseName}',
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
+              Text(
+                'الاختصاص المعتمد: $major   |   العدد الكلي للمقرر: ${widget.total}   |   العدد الفعلي: ${widget.actual}',
+                style: const TextStyle(color: Colors.black54),
+              ),
               const SizedBox(height: 10),
               Row(children: [
                 SegmentedButton<bool>(
@@ -519,7 +546,7 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
               // إحصائية عدد الطلاب في كل سنة دراسية
               Wrap(spacing: 8, runSpacing: 6, children: [
                 Chip(
-                  label: Text('المجموع: ${rows.length}',
+                  label: Text('الطلاب في القائمة: ${rows.length}',
                       style: const TextStyle(fontWeight: FontWeight.w700)),
                   visualDensity: VisualDensity.compact,
                 ),
@@ -529,24 +556,40 @@ class _CourseStudentsDialogState extends State<CourseStudentsDialog> {
                     visualDensity: VisualDensity.compact,
                   ),
               ]),
+              if (!yearsSet)
+                const Padding(
+                  padding: EdgeInsets.only(top: 6),
+                  child: Text(
+                    'حدود الترفيع غير محددة، فالسنة مأخوذة من ملف Excel. حدّدها من صفحة الإعدادات.',
+                    style: TextStyle(color: Color(0xFFB7791F)),
+                  ),
+                )
+              else if (widget.shared)
+                const Padding(
+                  padding: EdgeInsets.only(top: 6),
+                  child: Text(
+                    'السنة تُحسب من الساعات لطلاب الاختصاص المعتمد فقط، وطلاب الاختصاصات الأخرى سنتهم من الملف.',
+                    style: TextStyle(color: Colors.black54),
+                  ),
+                ),
               const SizedBox(height: 10),
               Expanded(
                 child: rows.isEmpty
                     ? empty('لا يوجد طلاب.')
-                    : tableCard(const [
-                        DataColumn(label: Text('الرقم الجامعي')),
-                        DataColumn(label: Text('الاسم')),
-                        DataColumn(label: Text('السنة الدراسية')),
-                        DataColumn(label: Text('الاختصاص')),
-                        DataColumn(label: Text('الساعات'), numeric: true),
+                    : tableCard([
+                        const DataColumn(label: Text('الرقم الجامعي')),
+                        const DataColumn(label: Text('الاسم')),
+                        const DataColumn(label: Text('الساعات الكلية'), numeric: true),
+                        const DataColumn(label: Text('السنة')),
+                        if (widget.shared) const DataColumn(label: Text('الاختصاص')),
                       ], [
                         for (final r in rows)
                           DataRow(cells: [
                             DataCell(Text('${r['student_id']}')),
                             DataCell(Text('${r['student_name'] ?? ''}')),
-                            DataCell(Text(yearLabel(r['class_rank']))),
-                            DataCell(Text('${r['last_major'] ?? ''}')),
                             DataCell(Text(fmtNum(r['total_hours']))),
+                            DataCell(Text(rowYearLabel(r))),
+                            if (widget.shared) DataCell(Text('${r['last_major'] ?? ''}')),
                           ]),
                       ]),
               ),
@@ -989,6 +1032,7 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   final majorCtrl = TextEditingController();
+  final yearCtrls = List.generate(4, (_) => TextEditingController());
   List<Map<String, Object?>> found = [];
   String current = '';
 
@@ -1002,7 +1046,45 @@ class _SettingsPageState extends State<SettingsPage> {
     current = await Logic.major();
     majorCtrl.text = current;
     found = await Logic.majorsWithCount();
+    await _loadYears();
     if (mounted) setState(() {});
+  }
+
+  Future<void> _loadYears() async {
+    final t = await Logic.yearThresholds(current);
+    for (var i = 0; i < yearCtrls.length; i++) {
+      yearCtrls[i].text = i < t.length ? '${t[i]}' : '';
+    }
+  }
+
+  Future<void> _saveYears() async {
+    final vals = yearCtrls.map((c) => c.text.trim()).toList();
+    final t = <int>[];
+    try {
+      var ended = false;
+      for (final v in vals) {
+        if (v.isEmpty) {
+          ended = true;
+          continue;
+        }
+        if (ended) throw 'لا تترك سنة فارغة بين سنتين محددتين.';
+        final n = int.tryParse(v);
+        if (n == null) throw 'أدخل أرقامًا صحيحة فقط في حقول الساعات.';
+        t.add(n);
+      }
+      await Logic.saveYearThresholds(current, t);
+    } catch (e) {
+      toast(context, errText(e), error: true);
+      return;
+    }
+    if (!mounted) return;
+    toast(
+      context,
+      t.isEmpty
+          ? 'أُلغيت حدود السنوات، وستؤخذ السنة من ملف Excel.'
+          : 'تم حفظ حدود السنوات للاختصاص «$current».',
+    );
+    widget.onChanged();
   }
 
   Future<void> _applyMajor() async {
@@ -1016,6 +1098,8 @@ class _SettingsPageState extends State<SettingsPage> {
     final n = await Logic.majorCount(m);
     if (!mounted) return;
     setState(() => current = m);
+    await _loadYears();
+    if (!mounted) return;
     toast(
       context,
       n == 0
@@ -1098,6 +1182,46 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
               ]),
             ],
+          ]),
+        ),
+      ),
+      const SizedBox(height: 14),
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('حدود الترفيع للاختصاص «$current»',
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 4),
+            const Text(
+                'اكتب أقل عدد من الساعات الكلية (المنجزة + المسجلة) يصل إليه الطالب ليصبح في كل سنة. '
+                'السنة الأولى تبدأ من 0 ساعة. اترك الحقول الأخيرة فارغة إن كان عدد السنوات أقل. '
+                'الحدود محفوظة لكل اختصاص على حدة، وتُستخدم لتحديد سنة الطالب في صفحة المقررات.',
+                style: TextStyle(color: Colors.black54)),
+            const SizedBox(height: 12),
+            Wrap(spacing: 12, runSpacing: 12, children: [
+              for (var i = 0; i < yearCtrls.length; i++)
+                SizedBox(
+                  width: 230,
+                  child: TextField(
+                    controller: yearCtrls[i],
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                      labelText: 'بداية ${yearName(i + 2)} (ساعة)',
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+            ]),
+            const SizedBox(height: 12),
+            Row(children: [
+              FilledButton(onPressed: _saveYears, child: const Text('حفظ الحدود')),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Text('إن تُركت كل الحقول فارغة تؤخذ السنة من ملف Excel.',
+                    style: TextStyle(color: Colors.black54)),
+              ),
+            ]),
           ]),
         ),
       ),
