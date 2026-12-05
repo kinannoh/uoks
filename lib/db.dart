@@ -64,6 +64,14 @@ CREATE TABLE IF NOT EXISTS excel_files (
   UNIQUE(file_name, academic_year, semester)
 )''',
   '''
+CREATE TABLE IF NOT EXISTS course_plan (
+  major_key TEXT NOT NULL,
+  course_num TEXT NOT NULL,
+  semester INTEGER,
+  level INTEGER,
+  PRIMARY KEY (major_key, course_num)
+)''',
+  '''
 CREATE TABLE IF NOT EXISTS settings (
   k TEXT PRIMARY KEY,
   v TEXT
@@ -115,6 +123,21 @@ class AppDb {
     await setSetting('seeded_requirements', '1');
   }
 
+  /// يزرع خطة اختصاص IT (الفصل والمستوى لكل مقرر) مرة واحدة.
+  static Future<void> _seedPlanOnce() async {
+    if (await getSetting('seeded_plan_it') != null) return;
+    final b = db.batch();
+    for (final r in kSeedPlan) {
+      b.insert(
+        'course_plan',
+        {'major_key': 'it', 'course_num': r[0], 'semester': r[1], 'level': r[2]},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    await b.commit(noResult: true);
+    await setSetting('seeded_plan_it', '1');
+  }
+
   static Future<void> _open() async {
     db = await databaseFactory.openDatabase(
       dbPath,
@@ -131,6 +154,7 @@ class AppDb {
       await db.execute(s); // ترقية هادئة: ينشئ ما ينقص فقط
     }
     await _seedOnce();
+    await _seedPlanOnce();
   }
 
   /// نسخة احتياطية من ملف قاعدة البيانات. تُرجع مسار النسخة.
