@@ -90,11 +90,58 @@ class Logic {
         [q, q]);
   }
 
+  /// طلاب المقرر مع السنة الدراسية. إن حُددت حدود الترفيع للاختصاص المعتمد
+  /// تُحسب السنة من الساعات الكلية (لطلاب هذا الاختصاص)، وإلا تؤخذ من الملف.
   static Future<List<Map<String, Object?>>> students(String courseNum,
       {required bool actualOnly, required bool shared}) async {
-    final m = shared ? null : await major();
+    final am = await major();
+    final m = shared ? null : am;
     final sql = kStudentsTemplate.replaceAll('{OK}', actualOnly ? kOkExpr : '1');
-    return AppDb.db.rawQuery(sql, [courseNum, m, m]);
+    final raw = await AppDb.db.rawQuery(sql, [courseNum, m, m]);
+    final t = await yearThresholds(am);
+    final amKey = am.trim().toLowerCase();
+    return [
+      for (final r in raw) {...r, ..._yearFields(r, t, amKey)},
+    ];
+  }
+
+  static Map<String, Object?> _yearFields(
+      Map<String, Object?> r, List<int> t, String amKey) {
+    final same = '${r['last_major'] ?? ''}'.trim().toLowerCase() == amKey;
+    if (t.isNotEmpty && same) {
+      final n = yearFromHours((r['total_hours'] as num?)?.toDouble() ?? 0, t);
+      return {'year_no': n, 'year_label': yearName(n)};
+    }
+    return {
+      'year_no': yearNum(r['class_rank']),
+      'year_label': yearLabel(r['class_rank']),
+    };
+  }
+
+  // ---- حدود الترفيع (لكل اختصاص) ----
+  static String _yearsKey(String m) => 'years:${m.trim().toLowerCase()}';
+
+  /// t[0] = أقل ساعات للسنة الثانية، t[1] للثالثة... (السنة الأولى تبدأ من 0).
+  static Future<List<int>> yearThresholds([String? m]) async {
+    m ??= await major();
+    final v = await AppDb.getSetting(_yearsKey(m));
+    if (v == null || v.trim().isEmpty) return [];
+    return v
+        .split(',')
+        .map((e) => int.tryParse(e.trim()))
+        .whereType<int>()
+        .toList();
+  }
+
+  /// قائمة فارغة = إلغاء الحدود (تعود السنة من الملف). يرمي رسالة عربية عند الخطأ.
+  static Future<void> saveYearThresholds(String m, List<int> t) async {
+    for (var i = 0; i < t.length; i++) {
+      if (t[i] <= 0) throw 'عدد الساعات يجب أن يكون أكبر من صفر';
+      if (i > 0 && t[i] <= t[i - 1]) {
+        throw 'يجب أن تزيد الساعات من سنة إلى التي تليها';
+      }
+    }
+    await AppDb.setSetting(_yearsKey(m), t.join(','));
   }
 
   static Future<List<Map<String, Object?>>> graduates(int minHours) async {
@@ -228,11 +275,29 @@ String yearLabel(Object? rank) {
   return 'السنة ${_yearNames[n] ?? n}';
 }
 
+String yearName(int n) => 'السنة ${_yearNames[n] ?? n}';
+
+/// السنة الدراسية من الساعات الكلية وحدود الترفيع t.
+int yearFromHours(double hours, List<int> t) {
+  var year = 1;
+  for (var i = 0; i < t.length; i++) {
+    if (hours >= t[i]) year = i + 2;
+  }
+  return year;
+}
+
+/// السنة المحسوبة للصف إن وُجدت، وإلا من عمود الملف.
+int rowYear(Map<String, Object?> r) =>
+    r['year_no'] is int ? r['year_no'] as int : yearNum(r['class_rank']);
+
+String rowYearLabel(Map<String, Object?> r) =>
+    (r['year_label'] as String?) ?? yearLabel(r['class_rank']);
+
 /// ترتيب الطلاب حسب السنة ثم الاسم.
 List<Map<String, Object?>> sortByYear(List<Map<String, Object?>> rows) {
   final out = [...rows];
   out.sort((a, b) {
-    final y = yearNum(a['class_rank']).compareTo(yearNum(b['class_rank']));
+    final y = rowYear(a).compareTo(rowYear(b));
     if (y != 0) return y;
     return '${a['student_name'] ?? ''}'.compareTo('${b['student_name'] ?? ''}');
   });
@@ -244,9 +309,9 @@ List<MapEntry<String, int>> yearStats(List<Map<String, Object?>> rows) {
   final count = <int, int>{};
   final label = <int, String>{};
   for (final r in rows) {
-    final n = yearNum(r['class_rank']);
+    final n = rowYear(r);
     count[n] = (count[n] ?? 0) + 1;
-    label[n] = yearLabel(r['class_rank']);
+    label[n] = rowYearLabel(r);
   }
   final keys = count.keys.toList()..sort();
   return [for (final k in keys) MapEntry(label[k]!, count[k]!)];
