@@ -1,3 +1,5 @@
+import 'package:sqflite_common_ffi/sqflite_ffi.dart' show ConflictAlgorithm;
+
 import 'db.dart';
 
 /// شرط "الطالب فعلي في المقرر" حسب نوع المتطلب السابق (r = course_requirements, s = student_data).
@@ -49,6 +51,13 @@ FROM student_data
 WHERE total_hours >= ? AND (? IS NULL OR LOWER(TRIM(last_major)) = LOWER(TRIM(?)))
 GROUP BY student_id
 ORDER BY student_name''';
+/// مقررات الجدول مع الفصل والمستوى من خطة الاختصاص (إن وُجدت).
+const String kCoursesTemplate = '''
+SELECT d.*, p.semester AS semester, p.level AS level
+FROM {TABLE} d
+LEFT JOIN course_plan p ON p.major_key = ? AND p.course_num = d.course_num
+WHERE d.course_num LIKE ? OR d.course_name LIKE ?
+ORDER BY d.course_num''';
 // ===== SQL-END =====
 
 class Logic {
@@ -81,13 +90,52 @@ class Logic {
     });
   }
 
+  /// مفتاح خطة الاختصاص: أي اختصاص فيه الكلمة IT (مثل "BS in IT Engineering") يعطي 'it'.
+  static String planKey(String major) {
+    final m = major.trim().toLowerCase();
+    return RegExp(r'\bit\b').hasMatch(m) ? 'it' : m;
+  }
+
+  /// هل توجد خطة (فصل ومستوى) للاختصاص المعتمد؟
+  static Future<bool> hasPlan() async {
+    final key = planKey(await major());
+    final r = await AppDb.db.rawQuery(
+        'SELECT COUNT(*) AS c FROM course_plan WHERE major_key = ?', [key]);
+    return ((r.first['c'] as int?) ?? 0) > 0;
+  }
+
+  /// يحفظ (أو يعدّل) الفصل والمستوى لمقرر ضمن خطة الاختصاص المعتمد.
+  static Future<void> savePlan(String courseNum, int semester, int level) async {
+    if (semester < 1 || semester > 3) throw 'الفصل يجب أن يكون 1 أو 2 أو 3';
+    if (level < 1 || level > 20) throw 'المستوى يجب أن يكون بين 1 و20';
+    final key = planKey(await major());
+    await AppDb.db.insert(
+      'course_plan',
+      {
+        'major_key': key,
+        'course_num': courseNum.trim(),
+        'semester': semester,
+        'level': level,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// يحذف الفصل والمستوى لمقرر من خطة الاختصاص المعتمد.
+  static Future<void> deletePlan(String courseNum) async {
+    final key = planKey(await major());
+    await AppDb.db.delete('course_plan',
+        where: 'major_key = ? AND course_num = ?',
+        whereArgs: [key, courseNum.trim()]);
+  }
+
   static Future<List<Map<String, Object?>>> courses(
-      {required bool shared, String query = ''}) {
+      {required bool shared, String query = ''}) async {
     final t = shared ? 'course_data_shared' : 'course_data';
     final q = '%${query.trim()}%';
-    return AppDb.db.rawQuery(
-        'SELECT * FROM $t WHERE course_num LIKE ? OR course_name LIKE ? ORDER BY course_num',
-        [q, q]);
+    final key = planKey(await major());
+    return AppDb.db
+        .rawQuery(kCoursesTemplate.replaceAll('{TABLE}', t), [key, q, q]);
   }
 
   /// طلاب المقرر مع السنة الدراسية. إن حُددت حدود الترفيع للاختصاص المعتمد
