@@ -164,6 +164,7 @@ Future<void> writeCoursesPdf(
   required List<Map<String, Object?>> rows,
   required String major,
   required bool shared,
+  bool withPlan = false,
 }) =>
     _writeTablePdf(
       path,
@@ -178,6 +179,8 @@ Future<void> writeCoursesPdf(
         PdfCol('#', pw.FixedColumnWidth(26), center: true),
         PdfCol('رمز المقرر', pw.FixedColumnWidth(80)),
         PdfCol('اسم المقرر', pw.FlexColumnWidth(5)),
+        if (withPlan) PdfCol('الفصل', pw.FixedColumnWidth(50), center: true),
+        if (withPlan) PdfCol('المستوى', pw.FixedColumnWidth(56), center: true),
         PdfCol('العدد الكلي', pw.FixedColumnWidth(70), center: true),
         PdfCol('العدد الفعلي', pw.FixedColumnWidth(70), center: true),
       ],
@@ -187,6 +190,8 @@ Future<void> writeCoursesPdf(
             '${i + 1}',
             '${rows[i]['course_num'] ?? ''}',
             '${rows[i]['course_name'] ?? ''}',
+            if (withPlan) '${rows[i]['semester'] ?? '—'}',
+            if (withPlan) '${rows[i]['level'] ?? '—'}',
             '${rows[i]['total_students'] ?? 0}',
             '${rows[i]['actual_students'] ?? 0}',
           ],
