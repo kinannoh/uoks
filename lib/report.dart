@@ -193,7 +193,8 @@ Future<void> writeCoursesPdf(
       ],
     );
 
-/// تقرير طلاب مقرر واحد مع إحصائية عدد الطلاب في كل سنة دراسية.
+/// تقرير طلاب مقرر واحد: معلومات المقرر + الرقم الجامعي والاسم والساعات الكلية والسنة،
+/// مع إحصائية عدد الطلاب في كل سنة.
 Future<void> writeCourseStudentsPdf(
   String path, {
   required String courseNum,
@@ -202,6 +203,9 @@ Future<void> writeCourseStudentsPdf(
   required List<Map<String, Object?>> rows,
   required String major,
   required bool shared,
+  required int total,
+  required int actual,
+  required bool yearsSet,
 }) {
   final stats = yearStats(rows);
   return _writeTablePdf(
@@ -209,19 +213,23 @@ Future<void> writeCourseStudentsPdf(
     title: 'طلاب المقرر: $courseNum - $courseName',
     info: [
       'الاختصاص المعتمد: $major',
+      'العدد الكلي للمقرر: $total   |   العدد الفعلي: $actual',
       actualOnly ? 'القائمة: الطلاب الفعليون' : 'القائمة: كل الطلاب',
-      'عدد الطلاب: ${rows.length}',
+      'عدد الطلاب في القائمة: ${rows.length}',
       if (stats.isNotEmpty)
         'إحصائية السنوات: ${stats.map((e) => '${e.key}: ${e.value}').join('  |  ')}',
+      yearsSet
+          ? 'السنة محسوبة من الساعات حسب حدود الترفيع في الإعدادات'
+          : 'السنة مأخوذة من ملف Excel (حدود الترفيع غير محددة)',
       'تاريخ التقرير: ${_date()}',
     ],
     cols: [
       PdfCol('#', pw.FixedColumnWidth(26), center: true),
       PdfCol('الرقم الجامعي', pw.FixedColumnWidth(80)),
       PdfCol('الاسم', pw.FlexColumnWidth(4)),
-      PdfCol('السنة الدراسية', pw.FixedColumnWidth(90)),
-      PdfCol('الاختصاص', pw.FlexColumnWidth(3)),
-      PdfCol('الساعات', pw.FixedColumnWidth(50), center: true),
+      PdfCol('الساعات الكلية', pw.FixedColumnWidth(70), center: true),
+      PdfCol('السنة', pw.FixedColumnWidth(90)),
+      if (shared) PdfCol('الاختصاص', pw.FlexColumnWidth(3)),
     ],
     rows: [
       for (var i = 0; i < rows.length; i++)
@@ -229,9 +237,9 @@ Future<void> writeCourseStudentsPdf(
           '${i + 1}',
           '${rows[i]['student_id'] ?? ''}',
           '${rows[i]['student_name'] ?? ''}',
-          yearLabel(rows[i]['class_rank']),
-          '${rows[i]['last_major'] ?? ''}',
           fmtNum(rows[i]['total_hours']),
+          rowYearLabel(rows[i]),
+          if (shared) '${rows[i]['last_major'] ?? ''}',
         ],
     ],
     emptyText: 'لا يوجد طلاب.',
